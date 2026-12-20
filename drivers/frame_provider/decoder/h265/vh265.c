@@ -4588,9 +4588,22 @@ static void stream_mode_fill_vf_pts(
 		hevc_print(hevc, H265_DEBUG_OUT_PTS,
 			"call pts_lookup_offset_us64(0x%x)\n", pic->stream_offset);
 		if ((vdec->vbuf.no_parser == 0) || (vdec->vbuf.use_ptsserv)) {
+			/*
+			 * Paired frames can all carry auxiliary PTS. The first
+			 * ptsserv lookup may then be an unpaired BL at EOS.
+			 * On its first miss ptsserv returns success with the
+			 * first check-in (e.g. the seek point). Treat that one
+			 * fallback as missing and let amlvideo continue by
+			 * duration. The failure flag stays set until reset.
+			 */
+			bool check_first = vdec->slave && hevc->eos &&
+				hevc->vf_pre_count &&
+				!first_lookup_pts_failed(PTS_TYPE_VIDEO);
+
 			if (pts_lookup_offset_us64(PTS_TYPE_VIDEO, pic->stream_offset,
 						  &vf->pts, frame_size,
-						  0, &vf->pts_us64) != 0) {
+						  0, &vf->pts_us64) != 0 ||
+			    (check_first && first_lookup_pts_failed(PTS_TYPE_VIDEO))) {
 				vf->pts = 0;
 				vf->pts_us64 = 0;
 				pic->pts_valid = false;
@@ -14482,6 +14495,95 @@ static void vh265_notify_work(struct work_struct *work)
 	return;
 }
 
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+/*
+ * Both layers consume one parser. At input EOS the scheduled layer owns
+ * the core until vdec_core_finish_run(), but the other layer won't run
+ * again to publish its reordered pictures. Drain it here, without restoring
+ * the parser or reading hardware state on behalf of the idle decoder.
+ */
+static struct hevc_state_s *hevc_eos_peer(struct vdec_s *vdec)
+{
+	struct vdec_s *other = vdec->slave ? vdec->slave : vdec->master;
+	struct hevc_state_s *hevc = vdec->private;
+	struct hevc_state_s *peer;
+
+	if (!other || other == vdec || vdec->status != VDEC_STATUS_ACTIVE ||
+	    (vdec->slave ? other->master : other->slave) != vdec ||
+	    vdec->type != VDEC_TYPE_STREAM_PARSER ||
+	    other->type != VDEC_TYPE_STREAM_PARSER ||
+	    vdec->format != VFORMAT_HEVC || other->format != VFORMAT_HEVC ||
+	    !vdec->input.eos || !other->input.eos ||
+	    vdec->next_status == VDEC_STATUS_DISCONNECTED ||
+	    other->next_status == VDEC_STATUS_DISCONNECTED ||
+	    other->status != VDEC_STATUS_CONNECTED || other->sched)
+		return NULL;
+
+	peer = other->private;
+	if (!peer || peer == hevc || peer->eos || peer->decoding_pic ||
+	    hevc->is_used_v4l || peer->is_used_v4l ||
+	    hevc->enable_fence || peer->enable_fence ||
+	    hevc->interlace_flag || peer->interlace_flag ||
+	    hevc->wait_buf || peer->wait_buf)
+		return NULL;
+
+	return peer;
+}
+
+static void flush_dv_layer(struct hevc_state_s *hevc)
+{
+	/* DEC_RESULT_DONE already checked the idle layer's last picture.
+	 * Consume decoded_poc just as hevc_pre_pic would on the next run.
+	 * Recovery may have flushed that picture already.
+	 */
+	struct PIC_s *pic = hevc->decoding_pic;
+
+	if (!pic)
+		pic = get_pic_by_POC(hevc, hevc->decoded_poc);
+	if (pic && (!pic->referenced || pic->output_ready || pic->vf_ref))
+		pic = NULL;
+
+	hevc->decoding_pic = NULL;
+	hevc->decoded_poc = INVALID_POC;
+	hevc->curr_POC = INVALID_POC;
+	flush_output(hevc, pic);
+}
+#endif
+
+static void hevc_flush_eos(struct hevc_state_s *hevc, struct vdec_s *vdec)
+{
+	struct PIC_s *pic;
+#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+	struct hevc_state_s *peer = hevc_eos_peer(vdec);
+
+	if (vdec_dual(vdec) && aux_data_is_avaible(hevc) &&
+	    hevc->decoding_pic)
+		dolby_get_meta(hevc);
+
+	if (peer) {
+		peer->eos = 1;
+		/* The receiver can look up EL as soon as BL is posted.
+		 * The active picture's error check can also trigger output.
+		 */
+		if (vdec->slave)
+			flush_dv_layer(peer);
+		check_pic_decoded_error(hevc, hevc->pic_decoded_lcu_idx);
+		flush_dv_layer(hevc);
+		if (vdec->master)
+			flush_dv_layer(peer);
+		return;
+	}
+#endif
+	check_pic_decoded_error(hevc, hevc->pic_decoded_lcu_idx);
+	pic = get_pic_by_POC(hevc, hevc->curr_POC);
+	hevc_print(hevc, PRINT_FLAG_VDEC_STATUS,
+		"%s: end of stream, last dec poc %d => 0x%pf\n",
+		__func__, hevc->curr_POC, pic);
+	flush_output(hevc, pic);
+	/* dummy vf with eos flag to backend */
+	notify_v4l_eos(vdec);
+}
+
 static void vh265_work_implement(struct hevc_state_s *hevc,
 	struct vdec_s *vdec,int from)
 {
@@ -14842,22 +14944,8 @@ static void vh265_work_implement(struct hevc_state_s *hevc,
 			}
 		}
 	} else if (hevc->dec_result == DEC_RESULT_EOS) {
-		struct PIC_s *pic;
 		hevc->eos = 1;
-#ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-		if ((vdec_dual(vdec)) && aux_data_is_avaible(hevc))
-			if (hevc->decoding_pic)
-				dolby_get_meta(hevc);
-#endif
-		check_pic_decoded_error(hevc,
-			hevc->pic_decoded_lcu_idx);
-		pic = get_pic_by_POC(hevc, hevc->curr_POC);
-		hevc_print(hevc, PRINT_FLAG_VDEC_STATUS,
-			"%s: end of stream, last dec poc %d => 0x%pf\n",
-			__func__, hevc->curr_POC, pic);
-		flush_output(hevc, pic);
-		/* dummy vf with eos flag to backend */
-		notify_v4l_eos(hw_to_vdec(hevc));
+		hevc_flush_eos(hevc, vdec);
 #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
 		hevc->shift_byte_count_lo
 			= READ_VREG(HEVC_SHIFT_BYTE_COUNT);
